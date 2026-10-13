@@ -107,72 +107,128 @@ export const getValoresBCV = async (req, res) => {
         // Opcional: podrías lanzar el error o continuar
     }
 
-    // --- SEGUNDO: GUARDAR EN BD (FUERA DEL FOREACH) ---
-    const monedasParaGuardar = Object.entries(tasasFiltradas);
+    // --- 1. ENVIAR AL BUS DE SERVICIOS (AS400) UNA SOLA VEZ ---
+    const payload = {
+        tipoOperacion: "tasaCambio",
+        fechaOperacion: fechaOperacion,
+        fechaValor: fechaValor,
+        valores: tasasFiltradas
+    };
 
-    for (const [moneda, valores] of monedasParaGuardar) {
+    console.log('📤 Payload preparado para enviar al endpoint:', url_endpoint);
+    console.log('📤 Enviando datos al endpoint:', JSON.stringify(payload));
+
+    // Envío de json al endpoint de la API REST que almacena los datos en el AS400
+    const response = await fetch(url_endpoint, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+    });
+
+    const responseBus = await response.json();
+    console.log('📥 Respuesta del servidor EndPoint:', responseBus);
+
+    // Validamos que el estatus HTTP sea exitoso y que la respuesta contenga la propiedad 'data' (incluso si viene vacía "")
+    const esRespuestaExitosa = response.ok && responseBus && ('data' in responseBus);
+
+    if (!esRespuestaExitosa) {
+        throw new Error(`Error HTTP en la petición al endpoint del BUS de servicios: ${response.status} ${response.statusText} - ${JSON.stringify(responseBus)}`);
+    }
+
+    // --- 2. SI LA RESPUESTA DEL BUS ES EXITOSA, GUARDAR EN BASE DE DATOS LOCAL ---
+    const queryText = `
+        INSERT INTO public.tb_valores 
+        (codigo_pais, compra, venta, create_at, modify_at, update_at, fecha_operacion, fecha_valor, active, moneda) 
+        VALUES ($1, $2, $3, now(), now(), now(), $4, $5, 1, $6)
+    `;
+
+    for (const tasa of tasasFiltradas) {
         try {
-            const queryText = `
-                INSERT INTO public.tb_valores 
-                (codigo_pais, compra, venta, create_at, modify_at, update_at, fecha_operacion, fecha_valor, active, moneda) 
-                VALUES ($1, $2, $3, now(), now(), now(), $4, $5, 1, $6)
-            `;
-            
             const values = [
-                valores.pais,
-                valores.compra,
-                valores.venta,
+                tasa.pais,
+                tasa.compra,
+                tasa.venta,
                 fechaOperacion,
                 fechaValor,
-                valores.moneda
+                tasa.moneda
             ];
 
             await pool.query(queryText, values);
-            console.log(`✅ Tasa ${moneda} guardada correctamente.`);
-
-
-            const payload = {
-                'tipoOperacion': "tasaCambio",
-                fechaOperacion: fechaOperacion,
-                fechaValor: fechaValor,
-                valores: tasasFiltradas
-            };
-
-            console.log('📤 Payload preparado para enviar an endpoint: ',url_endpoint);
-            console.log('📤 Enviando datos al endpoint:', JSON.stringify(payload));
-
-            // envio de json al endpoint de la api rest que almancena los datos en el AS400
-            const response = await fetch(url_endpoint, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify(payload)
-            });
-
-            if (!response.ok) {
-                throw new Error(`Error HTTP: ${response.status} ${response.statusText}`);
-            }
-
-            const data = await response.json();
-            console.log('Respuesta del servidor EndPoint:', data);
-
-
+            console.log(`✅ Tasa ${tasa.moneda} guardada correctamente.`);
         } catch (dbError) {
-            console.error(`❌ Error insertando la moneda ${moneda}:`, dbError.message);
+            console.error(`❌ Error insertando la moneda ${tasa.moneda}:`, dbError.message);
         }
     }
-    
 
+    // --- 3. RETORNAR RESPUESTA AL CLIENTE FUERA DEL CICLO ---
     return res.status(200).json({
         estatus: '200',
         mensaje: '✅ Tasas obtenidas con éxito y almacenadas en la base de datos',
-        fechaOperacion:fechaOperacion,
-        fechaValor:fechaValor,
+        fechaOperacion: fechaOperacion,
+        fechaValor: fechaValor,
         valores: tasasFiltradas
     });
 
   } catch (error) {
     console.error('Error en la operación:', error.response ? error.response.data : error.message);
+    return res.status(500).json({
+        estatus: '500',
+        mensaje: 'Error en la operación',
+        error: error.message
+    });
+  }
+};
+// --- CONTROLADOR PARA OBTENER HISTÓRICOS DESDE POSTGRESQL ---
+export const getHistoricoBCV = async (req, res) => {
+  try {
+    const { moneda, fecha_desde, fecha_hasta, limit = 1000 } = req.query;
+    let query = `
+      SELECT 
+        id, 
+        codigo_pais, 
+        moneda, 
+        compra, 
+        venta, 
+        TO_CHAR(fecha_operacion, 'YYYY-MM-DD') as fecha_operacion, 
+        TO_CHAR(fecha_valor, 'YYYY-MM-DD') as fecha_valor, 
+        TO_CHAR(create_at, 'YYYY-MM-DD HH24:MI:SS') as create_at 
+      FROM public.tb_valores 
+      WHERE 1=1
+    `;
+    const params = [];
+    let paramIndex = 1;
+
+    if (moneda && moneda !== 'TODAS') {
+      query += ` AND UPPER(moneda) = $${paramIndex++}`;
+      params.push(moneda.toUpperCase());
+    }
+    if (fecha_desde) {
+      query += ` AND fecha_operacion >= $${paramIndex++}::date`;
+      params.push(fecha_desde);
+    }
+    if (fecha_hasta) {
+      query += ` AND fecha_operacion <= $${paramIndex++}::date`;
+      params.push(fecha_hasta);
+    }
+
+    query += ` ORDER BY fecha_operacion DESC, id DESC LIMIT $${paramIndex}`;
+    params.push(parseInt(limit, 10) || 1000);
+
+    const result = await pool.query(query, params);
+
+    return res.status(200).json({
+      estatus: '200',
+      total: result.rows.length,
+      historicos: result.rows
+    });
+  } catch (error) {
+    console.error('❌ Error al obtener históricos:', error.message);
+    return res.status(500).json({
+      estatus: '500',
+      mensaje: 'Error al consultar históricos en base de datos',
+      error: error.message
+    });
   }
 };
