@@ -1,4 +1,5 @@
 import axios from 'axios';
+import crypto from 'crypto';
 import https from "https";
 import XLSX from 'xlsx';
 import { pool } from '../db.js'
@@ -9,9 +10,12 @@ const TARGET_MONEDAS = ['COP', 'EUR', 'RUB', 'USD'];
 const BCV_EXCEL_BASE_URL = 'https://www.bcv.org.ve/sites/default/files/EstadisticasGeneral';
 const REQUEST_TIMEOUT_MS = 15000;
 
-// Configuración para ignorar certificados self-signed (equivalente al -k de curl)
+// Configuración TLS compatible con OpenSSL 3 (Node 18+) y servidores legados / certificados no reconocidos del BCV
 const agent = new https.Agent({
-  rejectUnauthorized: false
+  rejectUnauthorized: false,
+  secureOptions: crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT,
+  ciphers: 'DEFAULT:@SECLEVEL=0',
+  minVersion: 'TLSv1'
 });
 
 /**
@@ -173,6 +177,66 @@ export const parsearExcelBCV = (excelBuffer, nombreHojaEspecifica = null) => {
 };
 
 /**
+ * Parsea la respuesta XML del nuevo endpoint del BCV (<TIPOSCAMBIOAL>) sin dependencias externas.
+ */
+export const parsearXmlApiBCV = (xmlString) => {
+  const fechaOpMatch = xmlString.match(/<TIPOSCAMBIOAL\b[^>]*\bFECHAOPERACION\s*=\s*["']([^"']+)["']/i);
+  const fechaOperacion = fechaOpMatch?.[1]?.trim()?.slice(0, 10);
+
+  // Buscar el bloque <MERCADO ...> (priorizando TIPO="OFICIAL")
+  const mercados = [...xmlString.matchAll(/<MERCADO\b([^>]*)>([\s\S]*?)<\/MERCADO>/gi)];
+  const mercadoMatch =
+    mercados.find((m) => /\bTIPO\s*=\s*["']OFICIAL["']/i.test(m[1])) || mercados[0];
+
+  const fechaValMatch = mercadoMatch?.[1]?.match(/\bFECHAVALOR\s*=\s*["']([^"']+)["']/i);
+  const fechaValor = fechaValMatch?.[1]?.trim()?.slice(0, 10);
+
+  if (!fechaOperacion || !fechaValor || !mercadoMatch) {
+    throw new Error('No se encontraron FECHAOPERACION o FECHAVALOR en el XML del BCV.');
+  }
+
+  const extraerTag = (bloque, tag) => {
+    const m = bloque.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+    return m ? m[1].trim() : '';
+  };
+
+  const tasasFiltradas = [];
+  const monedas = mercadoMatch[2].matchAll(/<MONEDA\b([^>]*)>([\s\S]*?)<\/MONEDA>/gi);
+
+  for (const [, attrs, contenido] of monedas) {
+    const swiftMatch = attrs.match(/\bSWIFT\s*=\s*["']([^"']+)["']/i);
+    const moneda = swiftMatch?.[1]?.trim().toUpperCase();
+    if (!moneda || !TARGET_MONEDAS.includes(moneda)) continue;
+
+    const pais = extraerTag(contenido, 'PAIS');
+    const compra = extraerTag(contenido, 'BDCOMPRABID');
+    const venta = extraerTag(contenido, 'BDVENTAASK');
+
+    if (!compra || !venta || compra === '-' || venta === '-') {
+      throw new Error(`Valores inválidos en el XML del BCV para ${moneda}: compra=${compra}, venta=${venta}`);
+    }
+
+    tasasFiltradas.push({
+      moneda,
+      pais,
+      compra,
+      venta
+    });
+  }
+
+  if (tasasFiltradas.length === 0) {
+    throw new Error('El XML del BCV no devolvió ninguna de las monedas requeridas.');
+  }
+
+  return {
+    fuente: 'API_BCV',
+    fechaOperacion,
+    fechaValor,
+    tasasFiltradas
+  };
+};
+
+/**
  * Plan A: Consulta la API principal del BCV (sin autenticación; pasos de login comentados por respaldo).
  */
 const obtenerTasasDesdeApiBCV = async () => {
@@ -203,7 +267,7 @@ const obtenerTasasDesdeApiBCV = async () => {
     timeout: REQUEST_TIMEOUT_MS,
     headers: {
       // 'Authorization': fullToken,
-      'Accept': 'application/json'
+      'Accept': 'application/xml, text/xml, application/json, */*'
     }
   });
 
@@ -211,8 +275,15 @@ const obtenerTasasDesdeApiBCV = async () => {
   console.log(tasasResponse.data);
 
   const respuestaTasas = tasasResponse.data;
-  const fechaOperacion = respuestaTasas?.FECHAOPERACION; // Ejemplo: "2024-06-14T00:00:00"
-  const fechaValor = respuestaTasas?.tipoDolarTCRF?.[0]?.FECHAVALOR; // Ejemplo: "2024-06-14T00:00:00"
+
+  // El nuevo endpoint tcseniat devuelve XML (<TIPOSCAMBIOAL>)
+  if (typeof respuestaTasas === 'string' && respuestaTasas.includes('<TIPOSCAMBIOAL')) {
+    return parsearXmlApiBCV(respuestaTasas);
+  }
+
+  // Compatibilidad con el formato JSON del endpoint anterior
+  const fechaOperacion = respuestaTasas?.FECHAOPERACION?.slice(0, 10);
+  const fechaValor = respuestaTasas?.tipoDolarTCRF?.[0]?.FECHAVALOR?.slice(0, 10);
   const todasLasMonedas = respuestaTasas?.tipoDolarTCRF?.[0]?.monedaTCREFs;
 
   if (!fechaOperacion || !fechaValor || !Array.isArray(todasLasMonedas)) {
@@ -278,7 +349,12 @@ export const getValoresBCV = async (req, res) => {
     } catch (apiError) {
       console.error(
         '⚠️ Error en la API principal del BCV, ejecutando Plan B (Excel):',
-        apiError.response ? apiError.response.data : apiError.message
+        {
+          code: apiError.code,
+          status: apiError.response?.status,
+          message: apiError.message,
+          data: apiError.response?.data
+        }
       );
       datosBCV = await obtenerTasasDesdeExcelBCV();
     }
